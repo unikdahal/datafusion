@@ -39,8 +39,8 @@ SELECT
   CASE WHEN value % 4 = 0 THEN value ELSE -1 END AS hk
 FROM range(0, ${NAJ_ROWS:-10000});
 
--- Large tables: used by the uncorrelated queries (Q01-Q03), whose cost is linear
--- in the table size.
+-- Large tables: used by uncorrelated NOT IN (Q01-Q03) and equality-correlated
+-- NOT IN with NULL probe or build values (Q15-Q16).
 CREATE TABLE large_outer AS
 SELECT
   value AS id,

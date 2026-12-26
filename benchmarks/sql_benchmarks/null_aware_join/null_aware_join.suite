@@ -16,7 +16,7 @@ short = "l"
 env = "NAJ_LARGE_ROWS"
 default = "1000000"
 values = ["1000000", "..."]
-help = "Rows per table for the uncorrelated NOT IN queries (Q01-Q03), whose cost is linear in the table size."
+help = "Rows per table for uncorrelated NOT IN (Q01-Q03) and equality-correlated NOT IN with NULL probe or build values (Q15-Q16)."
 
 [[examples]]
 command = "cargo run --release --bin benchmark_runner -- null_aware_join"
