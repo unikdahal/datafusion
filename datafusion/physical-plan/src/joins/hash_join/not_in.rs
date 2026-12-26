@@ -1372,6 +1372,8 @@ where
             lookup
                 .probe_indices
                 .extend(probe_rows.by_ref().take(self.batch_size));
+            // Only the new heads are positions that need translating.
+            debug_assert!(self.build_chunk.is_empty() && self.probe_chunk.is_empty());
             scope_map.lookup_heads(
                 probe_hashes,
                 &mut lookup.probe_indices,
@@ -1388,7 +1390,8 @@ where
             // The usual scope equality check rejects hash collisions.
             self.send()?;
             // Only a collision can leave a row with a longer chain unmarked.
-            if self.refresh(&mut lookup.probe_indices) {
+            if !lookup.probe_indices.is_empty() && self.refresh(&mut lookup.probe_indices)
+            {
                 let retry = std::mem::take(&mut lookup.probe_indices);
                 self.scope_matches(
                     scope_map,
@@ -1923,7 +1926,7 @@ mod tests {
     fn probe_scope_exists_checks_chain_heads_and_retries_collisions() -> Result<()> {
         // All build rows hash alike. Only the last row has a different key.
         let hashes = [7; 512];
-        let mut map = JoinHashMapU64::with_capacity(hashes.len());
+        let mut map = JoinHashMapU32::with_capacity(hashes.len());
         map.update_from_iter(Box::new(hashes.iter().enumerate().rev()), 0);
         let probe_keys = [1, 1, 2, 3, 4];
         let probe_hashes = [7, 7, 7, 7, 8];
@@ -2210,7 +2213,9 @@ mod tests {
             let mut case = Case::random(&mut rng);
             case.mark_build_rows = false;
             case.foreign_marks = false;
-            case.marked_before.resize(case.probe_keys.len(), false);
+            case.marked_before = (0..case.probe_keys.len())
+                .map(|_| rng.random_bool(0.1))
+                .collect();
             case.through_scope_map = true;
             case.filter_one_in = 1;
             let (marks, _) = case.run_with_existence(true)?;

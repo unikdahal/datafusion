@@ -159,8 +159,12 @@ pub(super) trait JoinHashMapWithHeads: JoinHashMapType {
     /// Whether any hash maps to more than one row.
     fn has_chains(&self) -> bool;
 
-    /// Append the first candidate for each matching hash. Retain in `rows`
-    /// only probes with more candidates in case scope equality fails.
+    /// Append the first candidate for each matching hash to `build` and
+    /// `probe` without clearing them. Retain in `rows` only probes with more
+    /// candidates in case scope equality fails.
+    ///
+    /// Requires `deleted_offset == 0` on every insertion because the stored
+    /// row indices address the chain array directly.
     fn lookup_heads(
         &self,
         hashes: &[u64],
