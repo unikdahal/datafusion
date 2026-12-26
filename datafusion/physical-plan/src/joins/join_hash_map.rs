@@ -154,6 +154,43 @@ pub trait JoinHashMapType: Send + Sync {
     fn len(&self) -> usize;
 }
 
+/// Non-pruning join maps can check scope existence without walking chains.
+pub(super) trait JoinHashMapWithHeads: JoinHashMapType {
+    /// Whether any hash maps to more than one row.
+    fn has_chains(&self) -> bool;
+
+    /// Append the first candidate for each matching hash. Retain in `rows`
+    /// only probes with more candidates in case scope equality fails.
+    fn lookup_heads(
+        &self,
+        hashes: &[u64],
+        rows: &mut Vec<u32>,
+        build: &mut Vec<u64>,
+        probe: &mut Vec<u32>,
+    );
+}
+
+fn lookup_heads<T: Copy + Into<u64>>(
+    map: &HashTable<(u64, T)>,
+    next: &[T],
+    hashes: &[u64],
+    rows: &mut Vec<u32>,
+    build: &mut Vec<u64>,
+    probe: &mut Vec<u32>,
+) {
+    rows.retain(|&row| {
+        let hash = hashes[row as usize];
+        if let Some(&(_, head)) = map.find(hash, |(h, _)| *h == hash) {
+            // Chain links are one-based, with zero denoting the end.
+            let index = head.into() - 1;
+            build.push(index);
+            probe.push(row);
+            return next[index as usize].into() != 0;
+        }
+        false
+    });
+}
+
 pub struct JoinHashMapU32 {
     // Stores hash value to last row index
     map: HashTable<(u64, u32)>,
@@ -182,6 +219,22 @@ impl JoinHashMapU32 {
 impl Debug for JoinHashMapU32 {
     fn fmt(&self, _f: &mut fmt::Formatter) -> fmt::Result {
         Ok(())
+    }
+}
+
+impl JoinHashMapWithHeads for JoinHashMapU32 {
+    fn has_chains(&self) -> bool {
+        self.chained
+    }
+
+    fn lookup_heads(
+        &self,
+        hashes: &[u64],
+        rows: &mut Vec<u32>,
+        build: &mut Vec<u64>,
+        probe: &mut Vec<u32>,
+    ) {
+        lookup_heads(&self.map, &self.next, hashes, rows, build, probe);
     }
 }
 
@@ -268,6 +321,22 @@ impl JoinHashMapU64 {
 impl Debug for JoinHashMapU64 {
     fn fmt(&self, _f: &mut fmt::Formatter) -> fmt::Result {
         Ok(())
+    }
+}
+
+impl JoinHashMapWithHeads for JoinHashMapU64 {
+    fn has_chains(&self) -> bool {
+        self.chained
+    }
+
+    fn lookup_heads(
+        &self,
+        hashes: &[u64],
+        rows: &mut Vec<u32>,
+        build: &mut Vec<u64>,
+        probe: &mut Vec<u32>,
+    ) {
+        lookup_heads(&self.map, &self.next, hashes, rows, build, probe);
     }
 }
 

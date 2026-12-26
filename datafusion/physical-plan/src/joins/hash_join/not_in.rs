@@ -44,7 +44,7 @@ use crate::joins::PartitionMode;
 use crate::joins::SharedBitmapBuilder;
 use crate::joins::hash_join::exec::{JoinLeftData, new_join_hashmap};
 use crate::joins::join_hash_map::ProbeOffset::{AtRow, MidChain};
-use crate::joins::join_hash_map::{JoinHashMapType, ProbeOffset};
+use crate::joins::join_hash_map::{JoinHashMapType, JoinHashMapWithHeads, ProbeOffset};
 use crate::joins::probe_completion::ProbeSideSummary;
 use crate::joins::utils::{
     BuildProbeJoinMetrics, JoinFilter, apply_join_filter_to_indices,
@@ -676,7 +676,7 @@ fn correlated_row_state(
 pub(super) struct BuildScopeMap {
     /// Set once the memory pool holds the map. Until then each use tries to
     /// reserve it again, as the pool may have freed memory since.
-    map: OnceLock<Box<dyn JoinHashMapType>>,
+    map: OnceLock<Box<dyn JoinHashMapWithHeads>>,
     /// Charged for the map once it is built. Its lock also makes the probe
     /// partitions build the map only once.
     reservation: Mutex<MemoryReservation>,
@@ -691,7 +691,7 @@ impl BuildScopeMap {
         &self,
         scope_values: &[ArrayRef],
         random_state: &RandomState,
-    ) -> Result<Option<&dyn JoinHashMapType>> {
+    ) -> Result<Option<&dyn JoinHashMapWithHeads>> {
         if let Some(map) = self.map.get() {
             return Ok(Some(map.as_ref()));
         }
@@ -749,7 +749,7 @@ enum NullValueScope {
     /// Hash table keyed by the correlation scope values of the NULL-valued
     /// build rows. Stored positions index into
     /// [`NullValueBuildRows::build_indices`], not the full build batch.
-    Map(Box<dyn JoinHashMapType>),
+    Map(Box<dyn JoinHashMapWithHeads>),
     /// The memory pool could not hold the map. Every probe row is paired, and
     /// the scope keys of each pair are compared (see [`BuildScopeMap`]).
     Unindexed,
@@ -923,6 +923,12 @@ fn mark_null_candidates_for_probe_batch(
         None => true,
     };
 
+    // For scalar NOT IN, either NULL value makes the comparison UNKNOWN.
+    // Without a filter, one equal scope suffices to mark a probe row.
+    let existence_only = matches!(marks, UnknownMarks::Probe(_))
+        && num_value_keys == 1
+        && filter.is_none();
+
     // Case 1: NULL-valued build rows paired with the probe rows in their
     // correlation scope.
     if let Some(null_rows) = null_value_build_rows {
@@ -934,7 +940,8 @@ fn mark_null_candidates_for_probe_batch(
                     UnmarkedPairs::new(marks, batch_size, &mut mark_scope_matches);
                 // The map indexes only the NULL-valued build rows; translate
                 // its positions back to build row indices.
-                pairs.scope_matches(
+                pairs.pair_scope(
+                    existence_only,
                     scope_map.as_ref(),
                     |position| null_rows.build_indices.value(position as usize),
                     probe_rows(0),
@@ -966,6 +973,16 @@ fn mark_null_candidates_for_probe_batch(
     // Case 2: NULL-valued probe rows paired with the build rows in their
     // correlation scope.
     if let Some(null_mask) = probe_null_value_mask {
+        // Case 1 may already have decided the NULL probes. Exclude them
+        // before deciding whether to build the full scope map.
+        let decided = match marks {
+            UnknownMarks::Probe(bitmap)
+                if existence_only && null_value_build_rows.is_some() =>
+            {
+                Some(bitmap.lock().finish_cloned())
+            }
+            _ => None,
+        };
         let null_probe_rows = |start: u32| {
             let values = null_mask.values();
             let start = start as usize;
@@ -976,6 +993,11 @@ fn mark_null_candidates_for_probe_batch(
             )
             .map(move |i| (start + i) as u32)
             .filter(in_scope)
+            .filter(|row| {
+                decided
+                    .as_ref()
+                    .is_none_or(|bits| !bits.value(*row as usize))
+            })
         };
 
         match scope_map {
@@ -986,7 +1008,8 @@ fn mark_null_candidates_for_probe_batch(
                 let mut pairs =
                     UnmarkedPairs::new(marks, batch_size, &mut mark_scope_matches);
                 match scope_map.get_or_try_init(build_scope_values, random_state)? {
-                    Some(scope_map) => pairs.scope_matches(
+                    Some(scope_map) => pairs.pair_scope(
+                        existence_only,
                         scope_map,
                         |build_row| build_row,
                         null_probe_rows(0),
@@ -1316,6 +1339,68 @@ where
                 })
             }
         }
+    }
+
+    /// With probe marks and scalar, unfiltered comparisons, try just the
+    /// head of each hash chain. As in [`Self::scope_matches`], `probe_rows`
+    /// must yield unique rows in increasing order, including on retry.
+    fn pair_scope(
+        &mut self,
+        existence_only: bool,
+        scope_map: &dyn JoinHashMapWithHeads,
+        to_build_row: impl Fn(u64) -> u64,
+        probe_rows: impl Iterator<Item = u32>,
+        probe_hashes: &[u64],
+        lookup: &mut LookupBuffers,
+    ) -> Result<()> {
+        // With unique hashes the regular lookup already returns at most
+        // one pair per probe and skips the chain array entirely.
+        if !existence_only || !scope_map.has_chains() {
+            return self.scope_matches(
+                scope_map,
+                to_build_row,
+                probe_rows,
+                probe_hashes,
+                lookup,
+            );
+        }
+        debug_assert!(matches!(self.marks, UnknownMarks::Probe(_)));
+        let mut probe_rows = probe_rows.peekable();
+        while probe_rows.peek().is_some() {
+            // Reuse the lookup buffer for the input rows and the retry list.
+            lookup.probe_indices.clear();
+            lookup
+                .probe_indices
+                .extend(probe_rows.by_ref().take(self.batch_size));
+            scope_map.lookup_heads(
+                probe_hashes,
+                &mut lookup.probe_indices,
+                &mut self.build_chunk,
+                &mut self.probe_chunk,
+            );
+            #[cfg(test)]
+            {
+                self.looked_up_matches += self.build_chunk.len();
+            }
+            for row in &mut self.build_chunk {
+                *row = to_build_row(*row);
+            }
+            // The usual scope equality check rejects hash collisions.
+            self.send()?;
+            // Only a collision can leave a row with a longer chain unmarked.
+            if self.refresh(&mut lookup.probe_indices) {
+                let retry = std::mem::take(&mut lookup.probe_indices);
+                self.scope_matches(
+                    scope_map,
+                    &to_build_row,
+                    retry.into_iter(),
+                    probe_hashes,
+                    lookup,
+                )?;
+                self.send()?;
+            }
+        }
+        Ok(())
     }
 
     /// Pairs each of `probe_rows` with the build rows that share the hash of
@@ -1796,10 +1881,90 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::joins::join_hash_map::JoinHashMapU64;
+    use crate::joins::join_hash_map::{JoinHashMapU32, JoinHashMapU64};
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
     use std::cell::Cell;
+
+    #[test]
+    fn probe_scope_exists_unique_hashes() -> Result<()> {
+        let hashes = [7, 8];
+        let mut map = JoinHashMapU32::with_capacity(hashes.len());
+        map.update_from_iter(Box::new(hashes.iter().enumerate()), 0);
+        let mut marks = BooleanBufferBuilder::new(3);
+        marks.append_n(3, false);
+        let marks = Mutex::new(marks);
+        let mark = |build: UInt64Array, probe: UInt32Array| {
+            // One equal scope, one hash collision and one absent hash.
+            assert_eq!(build.values(), &[2, 4]);
+            assert_eq!(probe.values(), &[0, 1]);
+            marks.lock().set_bit(0, true);
+            Ok(())
+        };
+        let mut pairs = UnmarkedPairs::new(UnknownMarks::Probe(&marks), 3, mark);
+        pairs.pair_scope(
+            true,
+            &map,
+            |pos| 2 * (pos + 1),
+            0..3,
+            &[7, 8, 9],
+            &mut LookupBuffers::default(),
+        )?;
+        assert_eq!(pairs.looked_up_matches, 2);
+        pairs.finish()?;
+        assert_eq!(
+            marks.into_inner().finish().iter().collect::<Vec<_>>(),
+            [true, false, false]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn probe_scope_exists_checks_chain_heads_and_retries_collisions() -> Result<()> {
+        // All build rows hash alike. Only the last row has a different key.
+        let hashes = [7; 512];
+        let mut map = JoinHashMapU64::with_capacity(hashes.len());
+        map.update_from_iter(Box::new(hashes.iter().enumerate().rev()), 0);
+        let probe_keys = [1, 1, 2, 3, 4];
+        let probe_hashes = [7, 7, 7, 7, 8];
+        for batch_size in [1, 3, 8192] {
+            let mut marks = BooleanBufferBuilder::new(probe_keys.len());
+            marks.append_n(probe_keys.len(), false);
+            let marks = Mutex::new(marks);
+            let mut visits = [0; 5];
+            let mark = |build: UInt64Array, probe: UInt32Array| {
+                let mut marks = marks.lock();
+                for (&b, &p) in build.values().iter().zip(probe.values()) {
+                    let p = p as usize;
+                    visits[p] += 1;
+                    let key = if b == 511 { 2 } else { 1 };
+                    if key == probe_keys[p] {
+                        marks.set_bit(p, true);
+                    }
+                }
+                Ok(())
+            };
+            let mut pairs =
+                UnmarkedPairs::new(UnknownMarks::Probe(&marks), batch_size, mark);
+            pairs.pair_scope(
+                true,
+                &map,
+                |row| row,
+                0..5,
+                &probe_hashes,
+                &mut LookupBuffers::default(),
+            )?;
+            pairs.finish()?;
+            let bits = marks.into_inner().finish();
+            assert_eq!(
+                bits.iter().collect::<Vec<_>>(),
+                [true, true, true, false, false]
+            );
+            assert_eq!(visits[..2], [1, 1]);
+            assert_eq!(visits[4], 0);
+        }
+        Ok(())
+    }
 
     /// The input of one run of [`UnmarkedPairs`]. Each row has a scope key,
     /// and the hash of a key is `key % hash_modulus`, so different scopes can
@@ -1913,6 +2078,10 @@ mod tests {
         /// Runs [`UnmarkedPairs`] like [`mark_null_candidates_for_probe_batch`]
         /// does, and returns the marks and the pairing.
         fn run(&self) -> Result<(Vec<bool>, Stats)> {
+            self.run_with_existence(false)
+        }
+
+        fn run_with_existence(&self, existence_only: bool) -> Result<(Vec<bool>, Stats)> {
             let mut bitmap = BooleanBufferBuilder::new(self.marked_before.len());
             for marked in &self.marked_before {
                 bitmap.append(*marked);
@@ -1970,7 +2139,8 @@ mod tests {
                     .update_from_iter(Box::new(build_hashes.iter().enumerate().rev()), 0);
                 let probe_hashes: Vec<u64> =
                     self.probe_keys.iter().map(|key| hash(*key)).collect();
-                pairs.scope_matches(
+                pairs.pair_scope(
+                    existence_only,
                     &scope_map,
                     |position| self.build_rows[position as usize],
                     self.probe_rows.iter().copied(),
@@ -2031,6 +2201,22 @@ mod tests {
         probe_reads: usize,
         /// The rows that `foreign_marks` marked.
         foreign_marks: Vec<usize>,
+    }
+
+    #[test]
+    fn probe_scope_exists_matches_brute_force() -> Result<()> {
+        let mut rng = StdRng::seed_from_u64(0xE7157);
+        for i in 0..1000 {
+            let mut case = Case::random(&mut rng);
+            case.mark_build_rows = false;
+            case.foreign_marks = false;
+            case.marked_before.resize(case.probe_keys.len(), false);
+            case.through_scope_map = true;
+            case.filter_one_in = 1;
+            let (marks, _) = case.run_with_existence(true)?;
+            assert_eq!(marks, case.expected_marks(), "case {i}: {case:?}");
+        }
+        Ok(())
     }
 
     /// Compares the marks of [`UnmarkedPairs`] with those of every pair, on

@@ -33,7 +33,7 @@ use crate::joins::hash_join::shared_bounds::{
 use crate::joins::hash_join::stream::{
     BuildSide, BuildSideInitialState, HashJoinStream, HashJoinStreamState,
 };
-use crate::joins::join_hash_map::{JoinHashMapU32, JoinHashMapU64};
+use crate::joins::join_hash_map::{JoinHashMapU32, JoinHashMapU64, JoinHashMapWithHeads};
 use crate::joins::join_index::{JoinIndexMap, ReservedJoinIndex};
 use crate::joins::key_range_bitmap::KeyRangeBitmap;
 use crate::joins::probe_completion::{Completion, ProbeCompletion};
@@ -3151,7 +3151,7 @@ pub(super) fn new_join_hashmap(
     num_rows: usize,
     reservation: &mut MemoryReservation,
     metrics: &BuildProbeJoinMetrics,
-) -> Result<Box<dyn JoinHashMapType>> {
+) -> Result<Box<dyn JoinHashMapWithHeads>> {
     let fixed_size_u32 = size_of::<JoinHashMapU32>();
     let fixed_size_u64 = size_of::<JoinHashMapU64>();
 
@@ -3586,7 +3586,8 @@ fn build_in_memory(
         // Use `u32` indices for the JoinHashMap when num_rows ≤ u32::MAX, otherwise use the
         // `u64` indice variant
         // Arc is used instead of Box to allow sharing with SharedBuildAccumulator for hash map pushdown
-        let mut hashmap = new_join_hashmap(num_rows, &mut map_reservation, metrics)?;
+        let mut hashmap: Box<dyn JoinHashMapType> =
+            new_join_hashmap(num_rows, &mut map_reservation, metrics)?;
 
         // Every slice shares everything beneath a dictionary or list view,
         // at any depth of a key, which `create_hashes` hashes on each call:
@@ -12119,12 +12120,13 @@ mod tests {
         Ok(())
     }
 
-    /// Runs a null-aware `LeftAnti` join with the value key `id` and the
+    /// Runs a null-aware anti join with the value key `id` and the
     /// scope key `grp`, over 10,000 build rows `(2 * i, i % 100)`, with a
     /// NULL `id` for each multiple of `null_build_every`, and the probe rows
     /// `(probe_ids[i], i)`, in a memory pool of `memory_limit` bytes or an
     /// unbounded one. Returns the output rows and the `build_mem_used` metric.
     async fn run_scope_key_anti_join(
+        join_type: JoinType,
         null_build_every: Option<i32>,
         probe_ids: Vec<Option<i32>>,
         memory_limit: Option<usize>,
@@ -12155,7 +12157,7 @@ mod tests {
             right,
             on,
             None,
-            JoinType::LeftAnti,
+            join_type,
             PartitionMode::CollectLeft,
         )?;
         let task_ctx = fallback_context(memory_limit);
@@ -12170,6 +12172,25 @@ mod tests {
         Ok((rows, build_mem_used))
     }
 
+    #[tokio::test]
+    async fn null_aware_right_anti_skips_decided_scopes() -> Result<()> {
+        // Only scope 0 has NULL build values. A NULL probe in that scope
+        // is already UNKNOWN, so it needs no map over all build rows.
+        let run =
+            |ids| run_scope_key_anti_join(JoinType::RightAnti, Some(100), ids, None);
+        let (rows, baseline) = run(vec![Some(1), Some(1)]).await?;
+        assert_eq!(rows, 1);
+        let (rows, decided) = run(vec![None, Some(1)]).await?;
+        assert_eq!(rows, 1);
+        assert_eq!(decided, baseline);
+
+        // The second NULL probe still needs to find a nonempty scope.
+        let (rows, both) = run(vec![None, None]).await?;
+        assert_eq!(rows, 0);
+        assert!(both >= baseline + 10_000 * size_of::<u32>());
+        Ok(())
+    }
+
     /// The hash table over the build rows' correlation scope keys is only
     /// looked up for probe rows with a NULL value key, so a probe side
     /// without one never builds it. A memory pool that holds the build side
@@ -12178,12 +12199,18 @@ mod tests {
     #[tokio::test]
     async fn null_aware_scope_map_built_only_for_null_probe_values() -> Result<()> {
         // `(0, 0)` matches the build row `(0, 0)`; `(1, 1)` matches nothing.
-        let (rows, without_null) =
-            run_scope_key_anti_join(None, vec![Some(0), Some(1)], None).await?;
+        let (rows, without_null) = run_scope_key_anti_join(
+            JoinType::LeftAnti,
+            None,
+            vec![Some(0), Some(1)],
+            None,
+        )
+        .await?;
         assert_eq!(rows, 9_999);
         // `(NULL, 1)` makes the 100 build rows with `grp = 1` UNKNOWN.
         let (rows, with_null) =
-            run_scope_key_anti_join(None, vec![Some(0), None], None).await?;
+            run_scope_key_anti_join(JoinType::LeftAnti, None, vec![Some(0), None], None)
+                .await?;
         assert_eq!(rows, 9_899);
         // The scope map holds a bucket and a chain entry for every build row.
         assert!(
@@ -12192,8 +12219,13 @@ mod tests {
         );
         // Not enough memory for the scope map.
         let limit = without_null + 10_000 * size_of::<u32>() / 2;
-        let (rows, build_mem_used) =
-            run_scope_key_anti_join(None, vec![Some(0), None], Some(limit)).await?;
+        let (rows, build_mem_used) = run_scope_key_anti_join(
+            JoinType::LeftAnti,
+            None,
+            vec![Some(0), None],
+            Some(limit),
+        )
+        .await?;
         assert_eq!(rows, 9_899, "fallback without the scope map");
         assert_eq!(
             build_mem_used, without_null,
@@ -12211,11 +12243,21 @@ mod tests {
         // the probe row `(0, 0)`, and `(0, 0)` matches the build row `(0, 0)`
         // no more, as its `id` is NULL.
         let probe_ids = vec![Some(0), Some(1)];
-        let (rows, unbounded) =
-            run_scope_key_anti_join(Some(100), probe_ids.clone(), None).await?;
+        let (rows, unbounded) = run_scope_key_anti_join(
+            JoinType::LeftAnti,
+            Some(100),
+            probe_ids.clone(),
+            None,
+        )
+        .await?;
         assert_eq!(rows, 9_900);
-        let (rows, build_mem_used) =
-            run_scope_key_anti_join(Some(100), probe_ids, Some(unbounded - 1)).await?;
+        let (rows, build_mem_used) = run_scope_key_anti_join(
+            JoinType::LeftAnti,
+            Some(100),
+            probe_ids,
+            Some(unbounded - 1),
+        )
+        .await?;
         assert_eq!(rows, 9_900);
         assert!(build_mem_used < unbounded, "{build_mem_used} < {unbounded}");
         Ok(())
